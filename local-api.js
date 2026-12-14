@@ -3,6 +3,10 @@
 
   const STORE_KEY = 'pd_store_v1';
   const GROQ_KEY_STORAGE = 'pd_groq_key';
+  const GOOGLE_CLIENT_ID_STORAGE = 'pd_google_client_id';
+  const DEFAULT_GOOGLE_CLIENT_ID = '245792791098-0t567bn7mv2jhh45rsc2l67447q1l5v6.apps.googleusercontent.com';
+  const GOOGLE_TOKEN_STORAGE = 'pd_google_token';
+  const GOOGLE_TOKEN_EXP_STORAGE = 'pd_google_token_exp';
 
   // ── Date Helpers ────────────────────────────────────────────────────────────
   function localDateStr(d = new Date()) {
@@ -293,6 +297,97 @@
     });
   }
 
+  // ── Google Identity Services (Calendar OAuth) ───────────────────────────────
+  function getGoogleClientId() {
+    return localStorage.getItem(GOOGLE_CLIENT_ID_STORAGE) || DEFAULT_GOOGLE_CLIENT_ID;
+  }
+
+  function getGoogleToken() {
+    const tok = localStorage.getItem(GOOGLE_TOKEN_STORAGE);
+    const exp = Number(localStorage.getItem(GOOGLE_TOKEN_EXP_STORAGE) || '0');
+    if (tok && Date.now() < exp - 30000) return tok;
+    return null;
+  }
+
+  function signInGoogle() {
+    return new Promise((resolve, reject) => {
+      if (!window.google?.accounts?.oauth2) {
+        return reject(new Error('Google Sign-In script still loading — try again in a second.'));
+      }
+      const client = window.google.accounts.oauth2.initTokenClient({
+        client_id: getGoogleClientId(),
+        scope: 'https://www.googleapis.com/auth/calendar',
+        callback: resp => {
+          if (resp.error) return reject(new Error(resp.error_description || resp.error));
+          localStorage.setItem(GOOGLE_TOKEN_STORAGE, resp.access_token);
+          localStorage.setItem(GOOGLE_TOKEN_EXP_STORAGE, String(Date.now() + (Number(resp.expires_in) || 3600) * 1000));
+          const btn = document.getElementById('pd-gcal-btn');
+          if (btn) btn.remove();
+          emitBroadcast('calendar_updated', {});
+          location.reload();
+          resolve(resp.access_token);
+        },
+      });
+      client.requestAccessToken({ prompt: 'consent' });
+    });
+  }
+
+  function signOutGoogle() {
+    const tok = getGoogleToken();
+    if (tok && window.google?.accounts?.oauth2) {
+      try { window.google.accounts.oauth2.revoke(tok); } catch (_) {}
+    }
+    localStorage.removeItem(GOOGLE_TOKEN_STORAGE);
+    localStorage.removeItem(GOOGLE_TOKEN_EXP_STORAGE);
+    location.reload();
+  }
+
+  async function gcalFetch(endpoint, options = {}) {
+    const tok = getGoogleToken();
+    if (!tok) throw new Error('Not signed into Google');
+    const res = await nativeFetch(`https://www.googleapis.com/calendar/v3/calendars/primary${endpoint}`, {
+      ...options,
+      headers: {
+        Authorization: `Bearer ${tok}`,
+        'Content-Type': 'application/json',
+        ...(options.headers || {}),
+      },
+    });
+    if (res.status === 401) {
+      localStorage.removeItem(GOOGLE_TOKEN_STORAGE);
+      localStorage.removeItem(GOOGLE_TOKEN_EXP_STORAGE);
+      throw new Error('Google session expired — tap Sign in with Google again.');
+    }
+    if (!res.ok) throw new Error(`Google Calendar error (${res.status}): ${await res.text()}`);
+    if (res.status === 204) return { ok: true };
+    return res.json();
+  }
+
+  function toGoogleEventPayload(body) {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    if (body.all_day) {
+      const startD = (body.start_time || todayStr()).slice(0, 10);
+      const endRaw = (body.end_time || startD).slice(0, 10);
+      const endObj = new Date(endRaw + 'T00:00:00');
+      if (endRaw <= startD) endObj.setDate(endObj.getDate() + 1);
+      return {
+        summary: body.title || body.summary || 'Event',
+        description: body.description || '',
+        start: { date: startD },
+        end: { date: localDateStr(endObj) },
+      };
+    }
+    const ensureSec = t => (t && t.length === 16 ? t + ':00' : t);
+    const startISO = new Date(ensureSec(body.start_time)).toISOString();
+    const endISO = new Date(ensureSec(body.end_time || body.start_time)).toISOString();
+    return {
+      summary: body.title || body.summary || 'Event',
+      description: body.description || '',
+      start: { dateTime: startISO, timeZone: tz },
+      end: { dateTime: endISO, timeZone: tz },
+    };
+  }
+
   // ── Settings / Apple Calendar Floating Drawer ───────────────────────────────
   function openKeyPrompt() {
     return new Promise(resolve => {
@@ -344,6 +439,7 @@
         padding: '16px',
       });
       const hasKey = !!localStorage.getItem(GROQ_KEY_STORAGE);
+      const hasGoogle = !!getGoogleToken();
       modal.innerHTML = `
         <div style="background:#14141b;border:1px solid #2b2b36;border-radius:14px;padding:18px;width:100%;max-width:340px;color:#eee;font-family:system-ui,sans-serif;display:flex;flex-direction:column;gap:10px">
           <div style="display:flex;justify-content:space-between;align-items:center">
@@ -351,6 +447,9 @@
             <button id="pd-m-close" style="background:none;border:0;color:#aaa;font-size:18px;cursor:pointer">✕</button>
           </div>
           <div style="font-size:12px;color:#9a9aa6">Data is saved locally on this device.</div>
+          <button id="pd-m-google" style="padding:10px;border-radius:9px;border:1px solid #333;background:#1d1d27;color:#eee;cursor:pointer;text-align:left">
+            ${hasGoogle ? '✅ Google Calendar Connected (Sign out)' : '🔑 Sign in with Google (Calendar)'}
+          </button>
           <button id="pd-m-groq" style="padding:10px;border-radius:9px;border:1px solid #333;background:#1d1d27;color:#eee;cursor:pointer;text-align:left">
             🤖 ${hasKey ? 'Update' : 'Set'} Groq API Key ${hasKey ? '(saved ✓)' : '(not set)'}
           </button>
@@ -368,6 +467,10 @@
       modal.onclick = e => { if (e.target === modal) modal.remove(); };
       document.body.appendChild(modal);
       modal.querySelector('#pd-m-close').onclick = () => modal.remove();
+      modal.querySelector('#pd-m-google').onclick = async () => {
+        if (getGoogleToken()) return signOutGoogle();
+        try { await signInGoogle(); } catch (e) { alert(e.message); }
+      };
       modal.querySelector('#pd-m-groq').onclick = async () => {
         await openKeyPrompt();
         modal.remove();
@@ -381,6 +484,34 @@
       modal.querySelector('#pd-m-imp').onclick = () => importBackup();
     };
     document.body.appendChild(pill);
+
+    if (!getGoogleToken() && !document.getElementById('pd-gcal-btn')) {
+      const gbtn = document.createElement('button');
+      gbtn.id = 'pd-gcal-btn';
+      gbtn.textContent = '🔑 Google';
+      gbtn.title = 'Sign in with Google for Calendar sync';
+      Object.assign(gbtn.style, {
+        position: 'fixed',
+        bottom: '76px',
+        right: '60px',
+        zIndex: '9999',
+        height: '38px',
+        padding: '0 12px',
+        borderRadius: '19px',
+        border: '1px solid rgba(46,226,125,0.35)',
+        background: 'rgba(22,22,29,0.92)',
+        color: '#2ee27d',
+        fontSize: '12px',
+        fontWeight: '600',
+        cursor: 'pointer',
+        backdropFilter: 'blur(8px)',
+        boxShadow: '0 4px 16px rgba(0,0,0,0.4)',
+      });
+      gbtn.onclick = async () => {
+        try { await signInGoogle(); } catch (e) { alert(e.message); }
+      };
+      document.body.appendChild(gbtn);
+    }
   }
 
   if (document.readyState === 'loading') {
@@ -877,10 +1008,31 @@
       return jsonResponse({ ok: true });
     }
 
-    // Calendar (Local + Apple Calendar .ics export)
+    // Calendar (Google Calendar when signed in, else Local + Apple Calendar .ics export)
     if (path === '/api/calendar/events' && method === 'GET') {
       const date = query.get('date');
       const days = parseInt(query.get('days') || '7', 10);
+      if (getGoogleToken()) {
+        let start, end;
+        if (date) {
+          const [y, m, d] = date.split('-').map(Number);
+          start = new Date(y, m - 1, d, 0, 0, 0);
+          end = new Date(y, m - 1, d + 1, 0, 0, 0);
+        } else {
+          const now = new Date();
+          start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0);
+          end = new Date(start.getTime() + days * 24 * 60 * 60 * 1000);
+        }
+        const qs = new URLSearchParams({
+          timeMin: start.toISOString(),
+          timeMax: end.toISOString(),
+          singleEvents: 'true',
+          orderBy: 'startTime',
+          maxResults: '50',
+        });
+        const data = await gcalFetch(`/events?${qs.toString()}`);
+        return jsonResponse(data.items || []);
+      }
       let list = s.calendar_events;
       if (date) {
         list = list.filter(ev => (ev.start?.dateTime || ev.start?.date || '').slice(0, 10) === date);
@@ -897,12 +1049,30 @@
       return jsonResponse(list);
     }
     if (path === '/api/calendar/week' && method === 'GET') {
-      const mon = new Date(weekStartStr());
+      const mon = new Date(weekStartStr() + 'T00:00:00');
       const dates = Array.from({ length: 7 }, (_, i) => {
         const d = new Date(mon);
         d.setDate(mon.getDate() + i);
         return localDateStr(d);
       });
+      if (getGoogleToken()) {
+        const nextMon = new Date(mon);
+        nextMon.setDate(mon.getDate() + 7);
+        const qs = new URLSearchParams({
+          timeMin: mon.toISOString(),
+          timeMax: nextMon.toISOString(),
+          singleEvents: 'true',
+          orderBy: 'startTime',
+          maxResults: '250',
+        });
+        const data = await gcalFetch(`/events?${qs.toString()}`);
+        const items = data.items || [];
+        const days = dates.map(ds => ({
+          date: ds,
+          events: items.filter(ev => (ev.start?.dateTime || ev.start?.date || '').slice(0, 10) === ds),
+        }));
+        return jsonResponse({ week_start: dates[0], dates, days });
+      }
       const days = dates.map(ds => ({
         date: ds,
         events: s.calendar_events.filter(ev => (ev.start?.dateTime || ev.start?.date || '').slice(0, 10) === ds),
@@ -910,6 +1080,13 @@
       return jsonResponse({ week_start: dates[0], dates, days });
     }
     if (path === '/api/calendar/events' && method === 'POST') {
+      if (getGoogleToken()) {
+        const created = await gcalFetch('/events', {
+          method: 'POST',
+          body: JSON.stringify(toGoogleEventPayload(body)),
+        });
+        return jsonResponse(created);
+      }
       const id = `ev_${++s.nextId}`;
       const ev = {
         id,
@@ -925,6 +1102,13 @@
     }
     if (path.startsWith('/api/calendar/events/') && method === 'PUT') {
       const id = path.split('/').pop();
+      if (getGoogleToken()) {
+        const updated = await gcalFetch(`/events/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(toGoogleEventPayload(body)),
+        });
+        return jsonResponse(updated);
+      }
       const ev = s.calendar_events.find(e => e.id === id);
       if (ev) {
         if (body.title) ev.summary = body.title;
@@ -937,6 +1121,10 @@
     }
     if (path.startsWith('/api/calendar/events/') && method === 'DELETE') {
       const id = path.split('/').pop();
+      if (getGoogleToken()) {
+        await gcalFetch(`/events/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        return jsonResponse({ ok: true });
+      }
       s.calendar_events = s.calendar_events.filter(e => e.id !== id);
       saveStore(s);
       return jsonResponse({ ok: true });
@@ -957,6 +1145,24 @@
         `Today is ${todayContext}.${eventsCtx}\n\nInstruction: ${body.text}`,
         0.1
       );
+      if (getGoogleToken()) {
+        if (parsed.action === 'delete' && parsed.event_id) {
+          await gcalFetch(`/events/${encodeURIComponent(parsed.event_id)}`, { method: 'DELETE' });
+          return jsonResponse({ ok: true, action: 'delete' });
+        }
+        if (parsed.action === 'update' && parsed.event_id) {
+          const event = await gcalFetch(`/events/${encodeURIComponent(parsed.event_id)}`, {
+            method: 'PATCH',
+            body: JSON.stringify(toGoogleEventPayload(parsed)),
+          });
+          return jsonResponse({ ok: true, action: 'update', event });
+        }
+        const event = await gcalFetch('/events', {
+          method: 'POST',
+          body: JSON.stringify(toGoogleEventPayload(parsed)),
+        });
+        return jsonResponse({ ok: true, action: 'create', event });
+      }
       if (parsed.action === 'delete' && parsed.event_id) {
         s.calendar_events = s.calendar_events.filter(e => e.id !== parsed.event_id);
         saveStore(s);

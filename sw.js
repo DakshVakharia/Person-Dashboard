@@ -1,4 +1,4 @@
-const CACHE = 'pd-pwa-v1';
+﻿const CACHE = 'pd-pwa-v2';
 const ASSETS = [
   './',
   './index.html',
