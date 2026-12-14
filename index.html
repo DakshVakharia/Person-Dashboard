@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Personal Dashboard</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <meta name="theme-color" content="#0a0a0f">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="apple-touch-icon" href="./icon-192.png">
+  <script>
+    const isMob = /android|iphone|ipad|ipod|mobile|phone/i.test(navigator.userAgent) || window.innerWidth <= 768;
+    location.replace(isMob ? './mobile.html' : './desktop.html');
+  </script>
+</head>
+<body style="background:#0a0a0f;color:#eee;font-family:sans-serif;display:flex;height:100vh;align-items:center;justify-content:center;gap:16px">
+  <a href="./mobile.html" style="color:#2ee27d">Mobile View</a>
+  <a href="./desktop.html" style="color:#aaa">Desktop View</a>
+</body>
+</html>
